@@ -41,6 +41,7 @@
 #import "NSString+MPPasswordCreation.h"
 #import "NSString+MPHash.h"
 #import "NSApplication+MPAdditions.h"
+#import "KPKTree+MPSynchronization.h"
 
 NSString *const MPDocumentDidAddGroupNotification             = @"com.hicknhack.macpass.MPDocumentDidAddGroupNotification";
 NSString *const MPDocumentDidAddEntryNotification             = @"com.hicknhack.macpass.MPDocumentDidAddEntryNotification";
@@ -83,6 +84,11 @@ NSString *const MPDocumentGroupKey                            = @"MPDocumentGrou
 @property (weak) IBOutlet NSImageView *warningViewImage;
 
 @property (atomic, assign) BOOL lockedForFileChange;
+
+/* Identifies the content of the file we last read or wrote, since sync clients change the date of files they did not modify */
+@property (atomic, copy) NSData *fileContentHash;
+/* Identifies the content of a save that is still in progress */
+@property (atomic, copy) NSData *pendingContentHash;
 
 @end
 
@@ -214,7 +220,30 @@ NSString *const MPDocumentGroupKey                            = @"MPDocumentGrou
   NSLog(@"Starting encryption…");
   NSData *data = [copy encryptWithKey:self.compositeKey format:format error:outError];
   NSLog(@"Finished encryption…");
+  self.pendingContentHash = data.SHA256Hash;
   return data;
+}
+
+- (void)saveToURL:(NSURL *)url ofType:(NSString *)typeName forSaveOperation:(NSSaveOperationType)saveOperation completionHandler:(void (^)(NSError * _Nullable))completionHandler {
+  self.pendingContentHash = nil;
+  [super saveToURL:url ofType:typeName forSaveOperation:saveOperation completionHandler:^(NSError * _Nullable errorOrNil) {
+    BOOL isCopy = (saveOperation == NSSaveToOperation || saveOperation == NSAutosaveElsewhereOperation);
+    if(!errorOrNil && !isCopy && self.pendingContentHash) {
+      self.fileContentHash = self.pendingContentHash;
+    }
+    self.pendingContentHash = nil;
+    completionHandler(errorOrNil);
+  }];
+}
+
+- (void)saveDocumentWithDelegate:(id)delegate didSaveSelector:(SEL)didSaveSelector contextInfo:(void *)contextInfo {
+  [self _updateFromFileBeforeSaving];
+  [super saveDocumentWithDelegate:delegate didSaveSelector:didSaveSelector contextInfo:contextInfo];
+}
+
+- (void)autosaveWithImplicitCancellability:(BOOL)autosavingIsImplicitlyCancellable completionHandler:(void (^)(NSError * _Nullable))completionHandler {
+  [self _updateFromFileBeforeSaving];
+  [super autosaveWithImplicitCancellability:autosavingIsImplicitlyCancellable completionHandler:completionHandler];
 }
 
 - (BOOL)readFromURL:(NSURL *)url ofType:(NSString *)typeName error:(NSError **)outError {
@@ -223,6 +252,7 @@ NSString *const MPDocumentGroupKey                            = @"MPDocumentGrou
    */
   self.tree = nil;
   self.encryptedData = [NSData dataWithContentsOfURL:url options:NSDataReadingUncached error:outError];
+  self.fileContentHash = self.encryptedData.SHA256Hash;
   return YES;
 }
 
@@ -268,64 +298,130 @@ NSString *const MPDocumentGroupKey                            = @"MPDocumentGrou
   return self.fileType;
 }
 
+#pragma mark External file changes
+- (NSDate *)_modificationDateOfFile {
+  return [NSFileManager.defaultManager attributesOfItemAtPath:self.fileURL.path error:nil].fileModificationDate;
+}
+
+/* The date is determined before reading, so a change while reading is noticed later on */
+- (NSData *)_contentOfFileWithModificationDate:(NSDate **)modificationDate {
+  *modificationDate = [self _modificationDateOfFile];
+  return *modificationDate ? [NSData dataWithContentsOfURL:self.fileURL options:NSDataReadingUncached error:nil] : nil;
+}
+
+/* NSDocument refuses to save if the date of the file does not match */
+- (void)_acknowledgeFileContent:(NSData *)content modificationDate:(NSDate *)modificationDate {
+  self.fileContentHash = content.SHA256Hash;
+  self.fileModificationDate = modificationDate;
+}
+
+- (BOOL)_isExternalChange:(NSData *)content modificationDate:(NSDate *)modificationDate {
+  NSAssert(NSThread.currentThread.isMainThread, @"Invoke only on main thread!");
+  if(!content || [modificationDate isEqualToDate:self.fileModificationDate]) {
+    return NO;
+  }
+  if(![modificationDate isEqualToDate:[self _modificationDateOfFile]]) {
+    return NO; // already outdated
+  }
+  NSData *contentHash = content.SHA256Hash;
+  if([contentHash isEqualToData:self.pendingContentHash]) {
+    return NO; // written by us, the date is updated once saving is done
+  }
+  if([contentHash isEqualToData:self.fileContentHash]) {
+    [self _acknowledgeFileContent:content modificationDate:modificationDate];
+    return NO;
+  }
+  return YES;
+}
+
+/*
+ The notification about a change might still be on its way when saving, so look for changes first.
+ Do not use file coordination here, since we might be asked to save by someone waiting to write the file.
+ */
+- (void)_updateFromFileBeforeSaving {
+  NSDate *modificationDate = [self _modificationDateOfFile];
+  if(!modificationDate || !self.fileModificationDate || [modificationDate isEqualToDate:self.fileModificationDate]) {
+    return;
+  }
+  NSData *content = [self _contentOfFileWithModificationDate:&modificationDate];
+  if(![self _isExternalChange:content modificationDate:modificationDate]) {
+    return;
+  }
+  BOOL shouldMerge = MPFileChangeStrategyMerge == [NSUserDefaults.standardUserDefaults integerForKey:kMPSettingsKeyFileChangeStrategy];
+  BOOL canMerge = self.tree && self.compositeKey && KPKDatabaseFormatKdbx == [KPKFormat.sharedFormat fileVersionForData:content].format;
+  if(shouldMerge && canMerge) {
+    /* NSDocument will ask what to do if this fails */
+    [self _mergeWithContent:content modificationDate:modificationDate key:self.compositeKey options:0 error:nil];
+  }
+}
+
 - (void)presentedItemDidChange {
   NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:self];
+  __block NSData *content;
+  __block NSDate *modificationDate;
   
   [coordinator coordinateReadingItemAtURL:self.fileURL options:NSFileCoordinatorReadingWithoutChanges error:nil byAccessor:^(NSURL * _Nonnull newURL) {
-    NSDictionary *attributes = [NSFileManager.defaultManager attributesOfItemAtPath:newURL.path error:nil];
-    if(NSOrderedSame == [attributes.fileModificationDate compare:self.fileModificationDate]) {
-      return; // no content change
+    if(![[self _modificationDateOfFile] isEqualToDate:self.fileModificationDate]) {
+      content = [self _contentOfFileWithModificationDate:&modificationDate];
     }
-    
-    if(self.encrypted) {
-      dispatch_async(dispatch_get_main_queue(), ^{
-        [self _handleFileChangeWithStrategy:MPFileChangeStrategyUseOther setAsDefault:NO];
-      });
-      return; // Done!
+  }];
+  if(!content) {
+    return; // no change or no file
+  }
+  
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if([self _isExternalChange:content modificationDate:modificationDate]) {
+      [self _handleExternalChange];
     }
-    
-    if(self.lockedForFileChange) {
-      return; // We are already displaying an alert
-    }
-    
-    /* Set the flag in this call! */
-    self.lockedForFileChange = YES;
-    
-    /* Dispatch the alert to the main queue */
-    dispatch_async(dispatch_get_main_queue(), ^{
-      MPFileChangeStrategy strategy = (MPFileChangeStrategy)[NSUserDefaults.standardUserDefaults integerForKey:kMPSettingsKeyFileChangeStrategy];
-      if(strategy != MPFileChangeStrategyAsk) {
-        [self _handleFileChangeWithStrategy:strategy setAsDefault:NO];
-        self.lockedForFileChange = NO;
-        return;
+  });
+}
+
+- (void)_handleExternalChange {
+  NSAssert(NSThread.currentThread.isMainThread, @"Invoke only on main thread!");
+  if(self.encrypted) {
+    [self _handleFileChangeWithStrategy:MPFileChangeStrategyUseOther setAsDefault:NO];
+    return; // Done!
+  }
+  if(!self.tree) {
+    return; // closed in the meantime
+  }
+  
+  if(self.lockedForFileChange) {
+    return; // We are already displaying an alert
+  }
+  
+  MPFileChangeStrategy strategy = (MPFileChangeStrategy)[NSUserDefaults.standardUserDefaults integerForKey:kMPSettingsKeyFileChangeStrategy];
+  if(strategy != MPFileChangeStrategyAsk) {
+    [self _handleFileChangeWithStrategy:strategy setAsDefault:NO];
+    return;
+  }
+  
+  self.lockedForFileChange = YES;
+  NSAlert *alert = [[NSAlert alloc] init];
+  alert.alertStyle = NSAlertStyleWarning;
+  alert.messageText = NSLocalizedString(@"FILE_CHANGED_BY_OTHERS_MESSAGE_TEXT", @"Message displayed when an open file was changed from another application");
+  alert.informativeText = NSLocalizedString(@"FILE_CHANGED_BY_OTHERS_INFO_TEXT", @"Informative text displayed when the file was change from another application");
+  alert.showsSuppressionButton = YES;
+  alert.suppressionButton.title = NSLocalizedString(@"SET_AS_DEFAULT_FILE_CHANGE_STRATEGY", @"Checkbox in dialog to set the selection as default file change strategy!");
+  [alert addButtonWithTitle:NSLocalizedString(@"FILE_CHANGE_STRATEGY_MERGE", @"Button in dialog to merge changes into file!")];
+  [alert addButtonWithTitle:NSLocalizedString(@"KEEP_OTHER_DISCARD_MINE", @"Button in dialog to reopen the file!")];
+  [alert addButtonWithTitle:NSLocalizedString(@"KEEP_MINE_DISCARD_OTHER", @"Button in dialog to ignore the changes to an open file!")];
+  [alert beginSheetModalForWindow:self.windowForSheet completionHandler:^(NSModalResponse returnCode) {
+    BOOL useAsDefault = (alert.suppressionButton.state == NSOnState);
+    switch(returnCode) {
+      case NSAlertFirstButtonReturn: {
+        [self _handleFileChangeWithStrategy:MPFileChangeStrategyMerge setAsDefault:useAsDefault];
+        break;
       }
-      NSAlert *alert = [[NSAlert alloc] init];
-      alert.alertStyle = NSAlertStyleWarning;
-      alert.messageText = NSLocalizedString(@"FILE_CHANGED_BY_OTHERS_MESSAGE_TEXT", @"Message displayed when an open file was changed from another application");
-      alert.informativeText = NSLocalizedString(@"FILE_CHANGED_BY_OTHERS_INFO_TEXT", @"Informative text displayed when the file was change from another application");
-      alert.showsSuppressionButton = YES;
-      alert.suppressionButton.title = NSLocalizedString(@"SET_AS_DEFAULT_FILE_CHANGE_STRATEGY", @"Checkbox in dialog to set the selection as default file change strategy!");
-      [alert addButtonWithTitle:NSLocalizedString(@"FILE_CHANGE_STRATEGY_MERGE", @"Button in dialog to merge changes into file!")];
-      [alert addButtonWithTitle:NSLocalizedString(@"KEEP_OTHER_DISCARD_MINE", @"Button in dialog to reopen the file!")];
-      [alert addButtonWithTitle:NSLocalizedString(@"KEEP_MINE_DISCARD_OTHER", @"Button in dialog to ignore the changes to an open file!")];
-      [alert beginSheetModalForWindow:self.windowForSheet completionHandler:^(NSModalResponse returnCode) {
-        BOOL useAsDefault = (alert.suppressionButton.state == NSOnState);
-        switch(returnCode) {
-          case NSAlertFirstButtonReturn: {
-            [self _handleFileChangeWithStrategy:MPFileChangeStrategyMerge setAsDefault:useAsDefault];
-            break;
-          }
-          case NSAlertSecondButtonReturn:
-            [self _handleFileChangeWithStrategy:MPFileChangeStrategyUseOther setAsDefault:useAsDefault];
-            break;
-          case NSAlertThirdButtonReturn:
-            [self _handleFileChangeWithStrategy:MPFileChangeStrategyKeepMine setAsDefault:useAsDefault];
-          default:
-            break;
-        }
-        self.lockedForFileChange = NO;
-      }];
-    });
+      case NSAlertSecondButtonReturn:
+        [self _handleFileChangeWithStrategy:MPFileChangeStrategyUseOther setAsDefault:useAsDefault];
+        break;
+      case NSAlertThirdButtonReturn:
+        [self _handleFileChangeWithStrategy:MPFileChangeStrategyKeepMine setAsDefault:useAsDefault];
+      default:
+        break;
+    }
+    self.lockedForFileChange = NO;
   }];
 }
 
@@ -343,7 +439,13 @@ NSString *const MPDocumentGroupKey                            = @"MPDocumentGrou
     
     [self revertToContentsOfURL:self.fileURL ofType:self.fileType error:nil];
   }
-  // else do nothing!
+  else if(strategy == MPFileChangeStrategyKeepMine) {
+    NSDate *modificationDate;
+    NSData *content = [self _contentOfFileWithModificationDate:&modificationDate];
+    if(content) {
+      [self _acknowledgeFileContent:content modificationDate:modificationDate];
+    }
+  }
 }
 
 - (void)importTree:(KPKTree *)tree {
@@ -394,25 +496,40 @@ NSString *const MPDocumentGroupKey                            = @"MPDocumentGrou
     [self _mergeWithContentsFromURL:url key:key options:0];
   }
 }
+
+/* Supply a modification date only if the content is the one of our own file */
+- (BOOL)_mergeWithContent:(NSData *)content modificationDate:(NSDate *)modificationDate key:(KPKCompositeKey *)key options:(KPKSynchronizationOptions)options error:(NSError **)error {
+  KPKTree *otherTree = [[KPKTree alloc] initWithData:content key:key error:error];
+  if(!otherTree) {
+    return NO;
+  }
+  [self.tree synchronizeWithTree:otherTree mode:KPKSynchronizationModeSynchronize options:options];
+  if(modificationDate) {
+    [self _acknowledgeFileContent:content modificationDate:modificationDate];
+    /* the key might have changed so update ours, otherwise saving would restore the old one */
+    NSDate *otherKeyChanged = otherTree.metaData.masterKeyChanged;
+    if(key != self.compositeKey && NSOrderedDescending != [self.tree.metaData.masterKeyChanged compare:otherKeyChanged]) {
+      self.compositeKey = key;
+      self.tree.metaData.masterKeyChanged = otherKeyChanged;
+    }
+  }
+  if(!modificationDate || [self.tree containsChangesMissingInTree:otherTree]) {
+    [self updateChangeCount:NSChangeDone];
+  }
+  NSUserNotification *notification = [[NSUserNotification alloc] init];
+  notification.title = NSApp.applicationName;
+  notification.informativeText = NSLocalizedString(@"AUTO_MERGE_NOTIFICATION_TEXT", @"Sucessfully merged external changes");
+  notification.deliveryDate = NSDate.date;
+  [NSUserNotificationCenter.defaultUserNotificationCenter scheduleNotification:notification];
+  return YES;
+}
+
 - (void)_mergeWithContentsFromURL:(NSURL *)url key:(KPKCompositeKey *)key options:(KPKSynchronizationOptions)options {
   NSError *error;
-  KPKTree *otherTree;
-  
-  if(key) {
-    otherTree = [[KPKTree alloc] initWithContentsOfUrl:url key:key error:&error];
-  }
-  
-  if(otherTree) {
-    [self.tree synchronizeWithTree:otherTree mode:KPKSynchronizationModeSynchronize options:options];
-    /* the key might have changed so update ours! */
-    [self updateChangeCount:NSChangeDone];
-    NSUserNotification *notification = [[NSUserNotification alloc] init];
-    notification.title = NSApp.applicationName;
-    notification.informativeText = NSLocalizedString(@"AUTO_MERGE_NOTIFICATION_TEXT", @"Sucessfully merged external changes");
-    notification.deliveryDate = NSDate.date;
-    [NSUserNotificationCenter.defaultUserNotificationCenter scheduleNotification:notification];
-  }
-  else {
+  NSDate *modificationDate = [url isEqual:self.fileURL] ? [self _modificationDateOfFile] : nil;
+  NSData *content = [NSData dataWithContentsOfURL:url options:NSDataReadingUncached error:&error];
+  BOOL didMerge = key && content && [self _mergeWithContent:content modificationDate:modificationDate key:key options:options error:&error];
+  if(!didMerge) {
     if(!key || error.code == KPKErrorPasswordAndOrKeyfileWrong) {
       NSWindow *sheet = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 100, 100)
                                                     styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskResizable
