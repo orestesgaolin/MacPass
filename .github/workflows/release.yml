@@ -33,7 +33,7 @@ jobs:
 
       # ── Dependencies ────────────────────────────────────────────
       - name: Setup Homebrew
-        uses: Homebrew/actions/setup-homebrew@master
+        uses: Homebrew/actions/setup-homebrew@main
 
       - name: Install Carthage
         run: brew install carthage create-dmg
